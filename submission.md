@@ -1,0 +1,198 @@
+# Mixtape Bug Hunt — Submission
+
+## Codebase Map
+
+### App structure
+
+- **`app.py`** — Flask app factory (`create_app`). Configures SQLAlchemy (SQLite by
+  default), registers four blueprints under URL prefixes (`/songs`, `/playlists`,
+  `/users`, `/feed`), and calls `db.create_all()` at startup. Exposes the shared `db`
+  instance that every model and service imports.
+- **`models.py`** — Defines 6 SQLAlchemy models: `User`, `Song`, `ListeningEvent`,
+  `Rating`, `Playlist`, `Notification`, plus three association tables:
+  - `friendships` — symmetric many-to-many between users.
+  - `song_tags` — many-to-many between songs and tags.
+  - `playlist_entries` — many-to-many between playlists and songs, but it's *not* a
+    plain join table: it carries `position` (explicit ordering), `added_by`, and
+    `added_at`. Songs in a playlist have an explicit position, not just insertion
+    order — `get_playlist_songs` relies on sorting by this column.
+  - `Rating` has a unique constraint on `(user_id, song_id)` — a user can only have
+    one rating per song; rating again updates the existing row rather than creating
+    a duplicate.
+- **`routes/`** — one blueprint per resource. Every route handler does request
+  parsing/validation, delegates to a `services/` function, and formats the response
+  (via each model's `to_dict()`). No business logic lives in routes.
+  - `songs.py` — search, get song detail, rate a song, log a listen.
+  - `playlists.py` — create playlist, get playlist detail, list/add songs.
+  - `users.py` — user profile, streak, notifications (list + mark read).
+  - `feed.py` — friends' "listening now" and general activity feed.
+- **`services/`** — where all business logic and DB queries live; this is also
+  where all 5 reported bugs live, per the README.
+  - `streak_service.py` — `record_listening_event()` logs a `ListeningEvent` and
+    calls `update_listening_streak()`, which compares `now.date()` to
+    `user.last_listened_at.date()` to decide whether to increment (consecutive day),
+    reset (gap), or no-op (same day).
+  - `feed_service.py` — `get_friends_listening_now()` returns each friend's most
+    recent `ListeningEvent` within a rolling 24-hour window; `get_activity_feed()`
+    is the unfiltered version (most recent N events, any age).
+  - `search_service.py` — `search_songs()` does a case-insensitive `ilike` match on
+    title/artist, outer-joined to `song_tags` to pull in tags.
+  - `notification_service.py` — `create_notification()` is the generic
+    write path. `add_to_playlist()` adds a song to a playlist and then calls
+    `create_notification()` to tell the original sharer. `rate_song()` saves/updates
+    a `Rating` row. `get_notifications()` / `mark_as_read()` read/update
+    notifications.
+  - `playlist_service.py` — `create_playlist()`, `get_playlist()`,
+    `get_playlist_songs()` (joins `playlist_entries` and orders by `position`),
+    `get_user_playlists()`.
+- **`tests/`** — `test_streaks.py`, `test_search.py`, `test_playlists.py` exercise
+  the corresponding services.
+- **`seed_data.py`** — populates the DB with 5 users, 13 songs, 3 playlists, 10 tags
+  for local testing.
+
+### Data flow: rating a song and notifying the sharer
+
+`POST /songs/<song_id>/rate`
+→ `routes/songs.py:rate()` parses `user_id`/`score` from the JSON body
+→ calls `notification_service.rate_song(user_id, song_id, score)`
+→ `rate_song()` validates the score range, looks up the `Song` and rater `User`,
+  checks for an existing `Rating` (via the unique `user_id, song_id` constraint) to
+  decide insert vs. update, commits, and returns the `Rating`.
+
+Note the naming: `rate_song` lives in `notification_service.py`, not
+`streak_service` or a dedicated ratings module — the file is really "things that
+can produce a notification," which is why `add_to_playlist` (which *does* call
+`create_notification()`) lives right next to it. By contrast, `rate_song` itself
+never calls `create_notification()` — it only writes the `Rating` row. This
+asymmetry between the two "friend interacts with your shared song" flows
+(playlist-add notifies, rating doesn't) is directly relevant to Issue #4.
+
+### Patterns noticed
+
+- **Routes are thin.** Every blueprint handler's job is: parse request → call one
+  service function → `jsonify()` the result (using each model's `to_dict()`) →
+  translate `ValueError` into a 4xx JSON error. All logic and all DB queries live in
+  `services/`.
+- **Services take/return primitives or model instances, not `Flask` objects.**
+  Read functions (`get_song`, `get_playlist`, `get_notifications`) return plain
+  dicts/lists; write functions (`rate_song`, `record_listening_event`,
+  `create_playlist`) return the SQLAlchemy model instance and let the route call
+  `.to_dict()`.
+- **Validation via `ValueError`.** Services raise `ValueError` for "not found" or
+  bad-input cases; routes uniformly catch `ValueError` and turn it into a 400/404
+  JSON response. There's no custom exception hierarchy.
+- **Ordering/state is often modeled via extra columns on association tables**
+  (`playlist_entries.position`, `.added_by`, `.added_at`) rather than separate
+  entities — worth checking closely whenever a bug involves ordering or "most
+  recent" semantics (playlists, feed).
+- **Time-based logic uses `datetime.now(timezone.utc)` consistently**, and several
+  services do their own date/window math directly (`streak_service` comparing
+  `.date()`, `feed_service` using a `timedelta(hours=24)` cutoff) rather than
+  relying on a shared utility — so each is a separate place a boundary condition
+  bug can hide.
+
+## Milestone 2 — Reproduction Notes
+
+Reproduced each issue directly against the service layer (Flask app context on the
+seeded DB), the same functions the routes call, and confirmed the actual API
+endpoints via `curl` where relevant. No fix code has been written yet.
+
+- **Issue #1 (streak resets on Sunday) — reproduced.** Set a user's
+  `last_listened_at` to a Saturday, then called
+  `streak_service.update_listening_streak(user, <that Sunday>)` (one calendar day
+  later, i.e. a legitimate consecutive-day listen). Expected streak 12 → 13;
+  actual streak reset to 1. Root cause is visibly the `today.weekday() != 6` guard
+  in `update_listening_streak` — it special-cases Sundays and refuses to
+  increment.
+
+- **Issue #2 (Friends Listening Now shows yesterday's activity) — reproduced.**
+  Inserted a `ListeningEvent` for a friend timestamped 22 hours in the past (i.e.
+  "last night" relative to "this morning"), then called
+  `feed_service.get_friends_listening_now()`. The friend still appeared. Root
+  cause: `RECENT_THRESHOLD = timedelta(hours=24)` is a rolling 24-hour window, not
+  a "today" (calendar-day) boundary, so anything from up to 24h ago still counts
+  as "now."
+
+- **Issue #3 (duplicate search results) — attempted, could not reproduce.**
+  Searched `"Anthem"` (matches "Crown Heights Anthem", which has 3 tags) via both
+  `search_service.search_songs()` directly and the live `GET /songs/search`
+  endpoint. Both returned exactly 1 result, not 3. Investigated further: raw SQL
+  against `song LEFT OUTER JOIN song_tags` genuinely returns 3 duplicate rows (the
+  join fans out once per tag, and `search_service.py` never calls `.distinct()` —
+  that part of my original hypothesis is a real latent code smell). But
+  `db.session.query(Song)...all()` (SQLAlchemy's legacy `Query` API, which is what
+  `search_service.py` uses) automatically de-duplicates full-entity results by
+  primary key — confirmed by installed `SQLAlchemy==2.0.51` in this environment
+  (`requirements.txt` only pins `sqlalchemy>=2.0.0`). Swapping to the modern
+  `select()`/`session.execute().scalars()` API on the exact same join *does*
+  reproduce 3 duplicates, confirming the join is the mechanism, but the code as
+  actually written doesn't surface it as user-visible duplicates on this
+  dependency version. Per the milestone guidance, setting this one aside in favor
+  of a bug I can actually observe end-to-end; may revisit as a stretch (the
+  missing `.distinct()` is still worth hardening even if currently masked).
+
+- **Issue #4 (no notification on rating) — reproduced.** Had one user rate
+  another user's shared song via `notification_service.rate_song()`, then checked
+  `get_notifications()` for the sharer — count was unchanged. Root cause: unlike
+  `add_to_playlist()`, which explicitly calls `create_notification()` after
+  recording the playlist change, `rate_song()` only writes the `Rating` row and
+  never calls `create_notification()` at all.
+
+- **Issue #5 (last song in a playlist never shows up) — reproduced.** Added a new
+  song to a playlist's join table directly (see incidental finding below for why
+  not via the API), then called `playlist_service.get_playlist_songs()`. The
+  newly-added (highest-position) song was missing from the result; the playlist
+  reported one fewer song than it actually contained. Root cause:
+  `get_playlist_songs()` returns `songs[:-1]` instead of `songs` — an off-by-one
+  slice that unconditionally drops the last item after sorting by position.
+
+### Incidental finding (not one of the 5 tracked issues)
+
+While reproducing Issue #5 through the real `POST /playlists/<id>/songs` endpoint,
+the request failed with a 500 error:
+`sqlite3.IntegrityError: NOT NULL constraint failed: playlist_entries.position`.
+`notification_service.add_to_playlist()` adds a song via
+`playlist.songs.append(song)`, which is a plain SQLAlchemy many-to-many
+relationship — it only populates the `playlist_id`/`song_id` columns on the
+`playlist_entries` association table, not the required `position` and `added_by`
+columns (both `nullable=False`, no default). In practice this means **adding a
+song to a playlist through the actual API currently always fails**, independent
+of the `[:-1]` bug. I worked around it for reproduction by inserting into
+`playlist_entries` directly, the same way `seed_data.py` and `tests/test_playlists.py`
+do. This is a real, user-facing bug (every "add song to playlist" request 500s)
+but sits outside the 5 filed issues — flagging it here in case it's worth fixing
+alongside Issue #5 for a truly working playlist-add flow.
+
+## Milestone 3 — Root Cause Analysis
+
+### Issue #1 — My listening streak keeps resetting
+
+**How I reproduced it:** Set a user's `last_listened_at` to a Saturday, then
+called `streak_service.update_listening_streak(user, <the following Sunday>)` —
+a genuinely consecutive calendar day. Streak went from 12 to 1 instead of 13.
+
+**How I found the root cause:** The bug is filed against `streak_service.py`
+(per the README), so I read `update_listening_streak()` top to bottom, since
+it's the only function that mutates `listening_streak`. The three-way
+`if/elif/else` on `days_since_last` was the obvious place to look, and the
+`elif` branch immediately stood out for having a second condition ANDed in
+(`and today.weekday() != 6`) that has nothing to do with "was this a
+consecutive day" — that's the only thing in the function that treats one day
+of the week differently from the rest.
+
+**The root cause:** `update_listening_streak()` only increments the streak
+when `days_since_last == 1` *and* `today.weekday() != 6`. Python's
+`date.weekday()` returns `6` for Sunday, so this condition is false — and the
+streak falls through to the `else` branch and resets to 1 — every time a
+user's consecutive-day listen happens to land on a Sunday. There's no
+legitimate reason a consecutive-day check should exclude one specific weekday;
+this reads as leftover/incorrect logic, not an intentional rule.
+
+**My fix and side-effect check:** Removed the `and today.weekday() != 6`
+clause so the `elif` is simply `days_since_last == 1`
+(`services/streak_service.py`). Re-ran the reproduction: Sat → Sun now
+correctly goes 12 → 13. Checked the other two branches are untouched: same-day
+listens still no-op (`days_since_last == 0`), and real gaps (`days_since_last
+>= 2`, any weekday) still reset to 1. `pytest tests/` (13 tests, none of which
+cover streaks directly but exercise search/playlists) still passes with no
+regressions.
