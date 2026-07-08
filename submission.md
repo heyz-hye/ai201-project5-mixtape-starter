@@ -268,3 +268,41 @@ just-added song. Checked the two adjacent existing tests
 (`test_playlist_returns_songs_in_order`, `test_empty_playlist_returns_empty_list`)
 still pass — ordering logic and empty-playlist handling were untouched by this
 change. Full `pytest tests/` suite (13 tests) passes.
+
+## Stretch — Issue #2 (4th bug fixed)
+
+### Issue #2 — Friends Listening Now shows people from yesterday
+
+**How I reproduced it:** Removed a friend's other listening events (seed data
+otherwise gives every one of nova's friends a very recent event, which was
+masking the bug on my first attempt), then added one `ListeningEvent` for that
+friend timestamped 22 hours in the past — i.e. genuinely "last night" relative
+to "this morning." `feed_service.get_friends_listening_now()` still returned
+that friend as currently listening.
+
+**How I found the root cause:** README maps this to `feed_service.py`. The
+docstring for `get_friends_listening_now()` says it should show friends who
+"listened to something recently... today," and the code computes `cutoff =
+datetime.now(timezone.utc) - RECENT_THRESHOLD` with `RECENT_THRESHOLD =
+timedelta(hours=24)`. That's a rolling 24-hour window, which is a different
+thing from "today" — an event from 11pm last night is only ~10 hours old at
+9am, well inside a 24-hour rolling window, even though it's not from today by
+the calendar.
+
+**The root cause:** The feed's recency filter is implemented as "within the
+last 24 hours" rather than "since midnight, local/UTC today." Those two
+definitions agree for roughly half of any given day and diverge for the other
+half — any event from the previous evening stays inside the 24-hour window
+until the same clock time rolls around the next day, which is exactly the
+"hangs around until the same time the next day" behavior nova reported.
+
+**My fix and side-effect check:** Replaced the rolling `timedelta(hours=24)`
+cutoff with a calendar-day boundary: `cutoff =
+datetime.combine(now.date(), time.min, tzinfo=timezone.utc)` — midnight UTC of
+the current day (`services/feed_service.py`; removed the now-unused
+`RECENT_THRESHOLD` constant and `timedelta` import). Re-ran the reproduction:
+the 22-hours-ago ("last night") event is now correctly excluded. Verified a
+genuinely same-day event (30 minutes ago) still appears, so the fix narrows
+the window without breaking the "currently listening" use case. Confirmed
+`get_activity_feed()` (the unfiltered activity feed, deliberately not
+time-boxed) is untouched. `pytest tests/` still passes.
