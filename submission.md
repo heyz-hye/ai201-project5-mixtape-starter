@@ -1,5 +1,42 @@
 # Mixtape Bug Hunt — Submission
 
+## AI Usage
+
+I used Claude Code throughout this project as a pair for reading and navigating
+the codebase, not for guessing fixes blind:
+
+- **Codebase orientation (Milestone 1):** Had it read every file in `app.py`,
+  `models.py`, `routes/`, and `services/` and summarize each file's
+  responsibility, then trace the full rate-a-song call chain
+  (`routes/songs.py` → `notification_service.rate_song()`). This is reflected
+  in the "Codebase Map" section below.
+- **Reproduction (Milestone 2):** Rather than asking the AI to guess where bugs
+  were, it wrote small reproduction scripts that called the actual service
+  functions directly (in a Flask app context against the seeded DB) and printed
+  actual vs. expected behavior for all 5 filed issues, before any fix code was
+  written.
+- **Where AI output was wrong and had to be corrected by actually running code:**
+  My first hypothesis for Issue #3 (search duplicates) — a missing `.distinct()`
+  after the `song_tags` outer join — looked right by inspection, matching the
+  obvious SQL-level cause. But running the reproduction against the real,
+  seeded DB showed 0 duplicates, not 3. Rather than accepting the code-reading
+  guess, we ran the raw SQL directly (which confirmed 3 duplicate rows) and
+  then the exact same query through the modern `select()`/`scalars()` API
+  (which also reproduced 3 duplicates) to isolate the discrepancy: SQLAlchemy's
+  legacy `Query.all()` API (what `search_service.py` actually uses)
+  auto-deduplicates full-entity results by primary key, silently masking the
+  bug on the installed `SQLAlchemy==2.0.51`. This is documented in the
+  "Milestone 2" section below and is a good example of why the reproduce-first
+  discipline matters — an AI-plausible root cause wasn't actually the observed
+  bug, and only running the code (not just reading it) caught that.
+- **Fix verification:** Every fix was re-run through the same reproduction
+  script used to confirm the bug, plus `pytest tests/`, before committing —
+  the AI's claim that a fix "should work" was checked against actual output
+  each time, not taken on faith (e.g. the Issue #2 fix initially looked like it
+  hadn't worked in a naive test, until we noticed the seeded data gave the test
+  friend an unrelated recent event that was masking the result — caught by
+  inspecting the actual returned data, not by re-asking the model).
+
 ## Codebase Map
 
 ### App structure
