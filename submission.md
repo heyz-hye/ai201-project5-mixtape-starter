@@ -233,3 +233,38 @@ existing behaviors still work: rating your own song still doesn't self-notify
 the existing `Rating` row rather than duplicating it (untouched
 existing/upsert logic), and `add_to_playlist()`'s own notification path is
 unmodified. `pytest tests/` still passes.
+
+### Issue #5 — The last song in a playlist never shows up
+
+**How I reproduced it:** Inserted a new song directly into a playlist's
+`playlist_entries` join table at the next `position` (bypassing the
+incidental `add_to_playlist()` 500 noted above — see that section), then
+called `playlist_service.get_playlist_songs()`. The playlist actually
+contained 7 songs but the function returned 6; the newest song was always the
+one missing.
+
+**How I found the root cause:** The README maps Issue #5 to
+`playlist_service.py`, and the darius report says "the missing one is always
+whatever was added most recently," which points at ordering/position logic
+specifically rather than a filter condition. `get_playlist_songs()` queries
+`Song` joined to `playlist_entries`, orders by `position` ascending, and then
+returns `[song.to_dict() for song in songs[:-1]]`. The `[:-1]` slice on an
+otherwise-correct, fully-fetched, correctly-ordered list is the whole bug —
+`tests/test_playlists.py` even has a comment on the affected assertion
+("Bug causes this to return 4") confirming this is the intended fault.
+
+**The root cause:** After building the full, correctly-ordered list of songs
+in the playlist, `get_playlist_songs()` slices it with `songs[:-1]`, which
+unconditionally drops the last element. Since the list is sorted ascending by
+`position`, the last element is always the most-recently-added song — so the
+function always hides exactly one song, and it's always the newest one,
+matching the report precisely.
+
+**My fix and side-effect check:** Changed `songs[:-1]` to `songs`
+(`services/playlist_service.py`) — the query already does all the necessary
+filtering and ordering; there was never a reason to drop the tail element.
+Re-ran the reproduction: a 7-song playlist now returns all 7, including the
+just-added song. Checked the two adjacent existing tests
+(`test_playlist_returns_songs_in_order`, `test_empty_playlist_returns_empty_list`)
+still pass — ordering logic and empty-playlist handling were untouched by this
+change. Full `pytest tests/` suite (13 tests) passes.
