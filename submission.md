@@ -196,3 +196,40 @@ listens still no-op (`days_since_last == 0`), and real gaps (`days_since_last
 >= 2`, any weekday) still reset to 1. `pytest tests/` (13 tests, none of which
 cover streaks directly but exercise search/playlists) still passes with no
 regressions.
+
+### Issue #4 — I got notified when a friend added my song to a playlist but not when they rated it
+
+**How I reproduced it:** Called `notification_service.rate_song(rater_id,
+song_id, 5)` for a song shared by a different user, then checked
+`get_notifications()` for the sharer before and after. The count was
+unchanged — no notification was created, matching the report exactly (rating
+saves, but silently, with no notification).
+
+**How I found the root cause:** Followed the call chain named in the README:
+`POST /songs/<song_id>/rate` → `routes/songs.py:rate()` →
+`notification_service.rate_song()`. Reading `rate_song()` end to end, it
+validates the score, loads the `Song`/`User`, upserts the `Rating` row, and
+commits — and then returns. Nothing in it calls `create_notification()`.
+Comparing it against `add_to_playlist()` right above it in the same file made
+the gap obvious: `add_to_playlist()` does the equivalent write *and then*
+checks `if song.shared_by != added_by_user_id` and calls
+`create_notification()`. `rate_song()` has no equivalent block at all.
+
+**The root cause:** `notification_service.py` has two "a friend interacted
+with your shared song" flows — adding to a playlist and rating — but only one
+of them (`add_to_playlist`) was ever wired up to actually call
+`create_notification()`. `rate_song()` persists the `Rating` but never
+notifies the song's original sharer, so ratings are silently invisible to the
+person who shared the song, regardless of who rates it or how many times.
+
+**My fix and side-effect check:** After the existing commit in `rate_song()`,
+added the same shape of check `add_to_playlist()` uses — `if song.shared_by !=
+user_id: create_notification(...)` — with a `"song_rated"` notification type
+and a body describing who rated the song and the score
+(`services/notification_service.py`). Re-ran the reproduction: notification
+count now goes from 1 to 2 after a friend rates a shared song. Verified the
+existing behaviors still work: rating your own song still doesn't self-notify
+(same guard as playlist-add), re-rating an already-rated song still updates
+the existing `Rating` row rather than duplicating it (untouched
+existing/upsert logic), and `add_to_playlist()`'s own notification path is
+unmodified. `pytest tests/` still passes.
